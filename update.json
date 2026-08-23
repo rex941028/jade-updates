@@ -1,13 +1,12 @@
 {
-  "version": "1.1.9",
-  "date": "2026-06-29",
+  "version": "1.2.0",
+  "date": "2026-08-23",
   "gemini_model": "gemini-2.5-flash-lite",
   "gemini_daily_limit": 500,
   "changelog": [
-    "統計圖表新增時段快速選擇（1個月/3個月/6個月/1年/自訂/全部），預設近1年",
-    "時段切換時自動調整時間粒度（短期→日、中期→月、全部→年）",
-    "自訂模式改為日曆選擇，確認後自動刷新圖表",
-    "大幅提升大資料量下的圖表效能，不再因資料龐大而卡頓"
+    "啟動時自動偵測 API 金鑰是否失效，失效立即提示更新",
+    "API 設定頁新增「測試金鑰」按鈕，可即時驗證金鑰是否有效",
+    "金鑰失效時的錯誤訊息改善，附申請新金鑰步驟說明"
   ],
   "app_url": "https://raw.githubusercontent.com/rex941028/jade-updates/main/app.py",
   "announcement": ""

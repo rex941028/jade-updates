@@ -22,7 +22,7 @@ DB_PATH  = os.path.join(BASE_DIR, 'data', 'customers.db')
 
 # ── 版本與自動更新 ─────────────────────────────────────────────────────────────
 # 每次推送更新時，同步修改此版本號。
-APP_VERSION = "1.1.9"
+APP_VERSION = "1.2.0"
 
 # 將此 URL 設為你 GitHub 上 update.json 的 Raw 連結。
 # 範例：https://raw.githubusercontent.com/你的帳號/jade-updates/main/update.json
@@ -481,6 +481,30 @@ def _parse_ocr_json(text: str) -> dict:
 
 
 _GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite'
+
+
+def _test_gemini_key(key: str):
+    """Quick validity check for a Gemini key. Returns (ok: bool, msg: str)."""
+    model = (_load_settings().get('gemini_model') or '').strip() or _GEMINI_FALLBACK_MODEL
+    url = (f'https://generativelanguage.googleapis.com/v1beta/models/'
+           f'{model}:generateContent?key={key}')
+    payload = {'contents': [{'parts': [{'text': 'Hi'}]}],
+               'generationConfig': {'maxOutputTokens': 4}}
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(),
+        headers={'content-type': 'application/json'}, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
+        return True, '金鑰有效'
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            return True, '金鑰有效（今日已達速率上限，金鑰本身正常）'
+        if e.code in (401, 403):
+            return False, f'金鑰無效或已過期（HTTP {e.code}）'
+        return False, f'API 錯誤（HTTP {e.code}）'
+    except Exception as ex:
+        return False, f'連線失敗：{ex}'
 
 
 def _ocr_with_gemini(b64: str, mime: str, key: str) -> dict:
@@ -1466,6 +1490,7 @@ class App(tk.Tk):
         self._refresh_list()
         _scan_line_from_notes()
         _start_update_check(self)
+        self._start_key_health_check()
 
     # ── Style ──────────────────────────────────────────────────────────────
 
@@ -2563,6 +2588,28 @@ class App(tk.Tk):
         tk.Button(gef, text='清除', font=(FONT, 9), bg='#EEEEEE', relief='flat',
                   command=do_clear_gem).pack(side='left')
 
+        def do_test_gem():
+            key = gem_var.get().strip()
+            if not key:
+                messagebox.showwarning('請輸入金鑰', '請先在欄位中輸入 Gemini API 金鑰。', parent=dlg)
+                return
+            _test_btn.config(text='測試中…', state='disabled')
+            dlg.update()
+            ok, msg = _test_gemini_key(key)
+            _test_btn.config(text='測試金鑰', state='normal')
+            if ok:
+                messagebox.showinfo('測試成功', f'✓ {msg}', parent=dlg)
+            else:
+                messagebox.showerror(
+                    '金鑰無效',
+                    f'✕ {msg}\n\n'
+                    f'請到 aistudio.google.com 申請新的免費金鑰：\n'
+                    f'登入 Google → 左側「Get API key」→「建立 API 金鑰」',
+                    parent=dlg)
+        _test_btn = tk.Button(gef, text='測試金鑰', font=(FONT, 9), bg='#E8F5E9', fg='#2A6C28',
+                              relief='flat', command=do_test_gem)
+        _test_btn.pack(side='left', padx=(6, 0))
+
         # ── Anthropic（付費）區塊 ──
         ant_frame = tk.LabelFrame(dlg, text='Anthropic（付費備選）',
                                   bg=WHITE, fg=GRAY, font=(FONT, 10),
@@ -2657,6 +2704,29 @@ class App(tk.Tk):
         else:
             self._quota_lbl.config(text=f'今日已辨識 {count} 張', fg='#888888')
 
+    def _start_key_health_check(self):
+        """Background check on startup: warn if stored Gemini key is invalid."""
+        auth = _get_api_auth()
+        if not auth or auth[0] != 'gemini':
+            return
+        key = auth[1]
+        def _worker():
+            ok, msg = _test_gemini_key(key)
+            if not ok:
+                self.after(0, lambda: self._warn_invalid_key(msg))
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _warn_invalid_key(self, reason: str):
+        fix = messagebox.askyesno(
+            '⚠ API 金鑰已失效',
+            f'偵測到目前的 Gemini API 金鑰已失效：\n{reason}\n\n'
+            f'圖片上傳功能將無法使用，建議立即更新金鑰。\n\n'
+            f'你可以到 aistudio.google.com 免費申請新金鑰。\n\n'
+            f'是否立即前往設定？',
+            parent=self)
+        if fix:
+            self._show_api_key_dialog()
+
     def _ensure_api_key(self) -> bool:
         """Check auth availability; show setup dialog if missing. Returns True if ready."""
         if _get_api_auth() is not None:
@@ -2723,7 +2793,10 @@ class App(tk.Tk):
                                   f'是否立即重新設定？')
                     elif msg == 'AUTH_INVALID':
                         label = '金鑰無效或已過期'
-                        detail = f'圖片「{fname}」辨識失敗：{label}。\n\n是否立即設定 API 金鑰並重試？'
+                        detail = (f'圖片「{fname}」辨識失敗：{label}。\n\n'
+                                  f'請到 aistudio.google.com 免費申請新金鑰：\n'
+                                  f'登入 Google → 左側「Get API key」→「建立 API 金鑰」\n\n'
+                                  f'是否立即設定新金鑰並重試？')
                     else:
                         label = '未設定金鑰'
                         detail = f'圖片「{fname}」辨識失敗：{label}。\n\n是否立即設定 API 金鑰並重試？'
