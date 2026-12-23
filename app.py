@@ -24,7 +24,7 @@ DB_PATH  = os.path.join(BASE_DIR, 'data', 'customers.db')
 
 # ── 版本與自動更新 ─────────────────────────────────────────────────────────────
 # 每次推送更新時，同步修改此版本號。
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # 將此 URL 設為你 GitHub 上 update.json 的 Raw 連結。
 # 範例：https://raw.githubusercontent.com/你的帳號/jade-updates/main/update.json
@@ -1019,9 +1019,12 @@ def _search_sold_items(query: str) -> list:
     if not tokens:
         return []
     conn = get_db()
+    # order_total: MAX because 1.2.0 counted "×N" lines once in original_price.
     rows = conn.execute(
-        'SELECT o.order_id, o.order_date, i.item_name, i.quantity, i.returned_qty, i.unit_price '
+        'SELECT o.order_id, o.order_date, i.item_name, i.quantity, i.returned_qty, i.unit_price, '
+        'MAX(o.original_price, o.product_price) order_total, o.shopee_account, c.real_name '
         'FROM order_items i JOIN orders o ON o.order_id = i.order_id '
+        'LEFT JOIN customers c ON c.shopee_account = o.shopee_account '
         "WHERE o.order_status != '不成立'" + ' AND i.item_name LIKE ?' * len(tokens) +
         ' ORDER BY o.order_date DESC, o.order_id, i.line_no',
         [f'%{t}%' for t in tokens]).fetchall()
@@ -1034,6 +1037,22 @@ def _count_missing_prices() -> int:
     n = conn.execute('SELECT COUNT(*) FROM order_items WHERE unit_price IS NULL').fetchone()[0]
     conn.close()
     return n
+
+
+def _missing_price_months() -> list:
+    """[('YYYY-MM', items)] of sold items without a price: the reports worth re-importing."""
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT substr(o.order_date, 1, 7), COUNT(*) '
+        'FROM order_items i JOIN orders o ON o.order_id = i.order_id '
+        "WHERE i.unit_price IS NULL AND o.order_status != '不成立' "
+        "AND o.order_date LIKE '____-__-%' GROUP BY 1 ORDER BY 1").fetchall()
+    conn.close()
+    return [tuple(r) for r in rows]
+
+
+def _account_label(acct: str) -> str:
+    return '（已停權）' if acct == '__banned__' else acct
 
 
 # ── Tooltip ───────────────────────────────────────────────────────────────────
@@ -1535,18 +1554,19 @@ class _ProductChartWindow(_BaseChartWindow):
 # ── Sold Price Search Window ──────────────────────────────────────────────────
 
 class _PriceSearchWindow(tk.Toplevel):
-    """查售價：輸入商品關鍵字，列出所有已賣出商品的單價。"""
+    """查售價：輸入商品關鍵字，列出所有已賣出商品的單價與買家。"""
 
     _MAX_ROWS = 500  # keeps typing smooth; the summary always covers every match
-    _COLS = (('date', '訂單日期', 95, 'w'), ('price', '單價 NT$', 85, 'e'),
-             ('qty', '數量', 50, 'center'), ('item', '商品', 560, 'w'),
-             ('note', '備註', 80, 'center'))
+    _COLS = (('date', '訂單日期', 95, 'w'), ('price', '單價 NT$', 95, 'e'),
+             ('qty', '數量', 45, 'center'), ('item', '商品', 500, 'w'),
+             ('name', '買家姓名', 95, 'w'), ('acct', '蝦皮帳號', 135, 'w'),
+             ('note', '備註', 70, 'center'))
 
     def __init__(self, master):
         super().__init__(master)
         self.title('查售價')
-        self.geometry('940x560')
-        self.minsize(640, 360)
+        self.geometry('1120x560')
+        self.minsize(820, 360)
         self.configure(bg=WHITE)
         self.transient(master)
         self._job       = None
@@ -1566,11 +1586,13 @@ class _PriceSearchWindow(tk.Toplevel):
         self._entry.pack(side='left', padx=4)
         self._entry.bind('<Return>', lambda _: self.refresh())
         App._btn(bar, '✕ 清除', GRAY, self._clear, small=True).pack(side='left', padx=6)
+        self._fill_btn = App._btn(bar, '補齊單價', JADE, self._fill_prices, small=True)
 
         self._summary = tk.Label(self, bg=WHITE, fg=JADE, font=(FONT, 11, 'bold'), anchor='w')
         self._summary.pack(fill='x', padx=16, pady=(10, 6))
-        tk.Label(self, text='單價為折優惠券前的商品價格；紅字為已退貨，不計入價格範圍。雙擊可看訂單內容。',
-                 bg=WHITE, fg=GRAY, font=(FONT, 9), anchor='w').pack(
+        tk.Label(self, text='單價為折優惠券前的商品價格；「整單」是多件一起買的總額，個別單價還不知道。\n'
+                            '紅字為已退貨。整單與退貨都不計入價格範圍。雙擊可看訂單內容。',
+                 bg=WHITE, fg=GRAY, font=(FONT, 9), anchor='w', justify='left').pack(
             side='bottom', fill='x', padx=16, pady=(4, 10))
 
         box = tk.Frame(self, bg=WHITE)
@@ -1623,12 +1645,33 @@ class _PriceSearchWindow(tk.Toplevel):
                     ('unknown',)  if price is None else ())
             iid = self._tree.insert('', 'end', tags=tags, values=(
                 (r['order_date'] or '')[:10],
-                '待補' if price is None else f'{price:,.0f}',
+                f"整單 {r['order_total']:,.0f}" if price is None else f'{price:,.0f}',
                 r['quantity'],
                 r['item_name'].removeprefix('瑾琰上品｜'),
+                r['real_name'] or '',
+                _account_label(r['shopee_account']),
                 note))
             self._order_ids[iid] = r['order_id']
         self._summary.config(text=self._summarize(query, rows))
+        if _missing_price_months():
+            self._fill_btn.pack(side='right', padx=(0, 16))
+        else:
+            self._fill_btn.pack_forget()
+
+    def _fill_prices(self):
+        """Say which months' reports hold the missing prices, then open the normal import."""
+        years, total = {}, 0
+        for month, count in _missing_price_months():
+            years.setdefault(month[:4], []).append(str(int(month[5:7])))
+            total += count
+        months = '\n'.join(f"{y} 年：{'、'.join(m)} 月" for y, m in years.items())
+        if messagebox.askokcancel(
+                '補齊單價',
+                f'有 {total} 件商品是舊版匯入的多件訂單，當時只存了整單金額。\n\n'
+                f'重新匯入以下月份的蝦皮訂單報表，就會自動補上每件的單價：\n\n{months}\n\n'
+                f'按「確定」選擇報表，可以一次選多個檔案。',
+                parent=self):
+            self.master._import_excel()
 
     def _summarize(self, query, rows) -> str:
         if not query:
@@ -1645,13 +1688,13 @@ class _PriceSearchWindow(tk.Toplevel):
             low, high = min(prices), max(prices)
             text += f'　單價 NT$ {low:,.0f}' + (f'～{high:,.0f}' if high > low else '')
         if missing:
-            text += f'　※ {missing} 筆單價待補，重新匯入歷史報表即可補齊'
+            text += f'　※ {missing} 筆只有整單金額'
         return text
 
     def _full_name(self, event) -> str:
         """Tooltip text: the whole product name, which is often wider than the column."""
         iid = self._tree.identify_row(event.y)
-        if not iid or self._tree.identify_column(event.x) != '#4':
+        if not iid or self._tree.column(self._tree.identify_column(event.x), 'id') != 'item':
             return ''
         return self._tree.set(iid, 'item')
 
@@ -2567,7 +2610,7 @@ class App(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         for r in rows:
             acct  = r['shopee_account']
-            acct_display = '（已停權）' if acct == '__banned__' else acct
+            acct_display = _account_label(acct)
             name  = ('★ ' if (r['cnt'] >= 5 and r['sales_rev'] >= 10000) else '') + (r['real_name'] or '')
             spent = f"NT$ {r['rev']:,.0f}" if r['rev'] else '-'
             last  = (r['last_date'] or '')[:10]
