@@ -24,7 +24,7 @@ DB_PATH  = os.path.join(BASE_DIR, 'data', 'customers.db')
 
 # ── 版本與自動更新 ─────────────────────────────────────────────────────────────
 # 每次推送更新時，同步修改此版本號。
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 
 # 將此 URL 設為你 GitHub 上 update.json 的 Raw 連結。
 # 範例：https://raw.githubusercontent.com/你的帳號/jade-updates/main/update.json
@@ -2321,14 +2321,14 @@ class App(tk.Tk):
 
         ni = _calc_net(o)
 
-        # Parse product list for multi-item display
-        raw_product = o['product_name'] or ''
-        product_parts = [s.strip() for s in raw_product.split('|') if s.strip()]
-        multi_item    = len(product_parts) > 1
+        conn  = get_db()
+        items = conn.execute('SELECT * FROM order_items WHERE order_id=? ORDER BY line_no',
+                             (o['order_id'],)).fetchall()
+        conn.close()
 
         dlg = tk.Toplevel(self)
         dlg.title('訂單詳情')
-        win_h = 680 if multi_item and len(product_parts) > 2 else 640
+        win_h = 680 if len(items) > 2 else 640
         dlg.geometry(f'580x{win_h}')
         dlg.configure(bg=WHITE)
         dlg.transient(self)
@@ -2357,25 +2357,47 @@ class App(tk.Tk):
         fr.columnconfigure(1, weight=1)
         row_i = 0
 
-        def add_field(label, value, height=1):
+        def add_field(label, value):
             nonlocal row_i
-            tk.Label(fr, text=label, bg=WHITE, fg=GRAY,
-                     font=(FONT, 9), anchor='ne' if height > 1 else 'e').grid(
-                row=row_i, column=0, sticky='ne' if height > 1 else 'e',
-                padx=(8, 8), pady=2)
-            if height == 1:
-                e = tk.Entry(fr, font=(FONT, 10), relief='solid', bd=1,
-                             readonlybackground='#F9F9F9', fg=TEXT)
-                e.insert(0, value or '')
-                e.config(state='readonly')
-                e.grid(row=row_i, column=1, sticky='ew', pady=2)
-            else:
-                t = tk.Text(fr, font=(FONT, 10), relief='solid', bd=1,
-                            bg='#F9F9F9', fg=TEXT, height=height, wrap='word')
-                t.insert('1.0', value or '')
-                t.config(state='disabled')
-                t.grid(row=row_i, column=1, sticky='ew', pady=2)
+            tk.Label(fr, text=label, bg=WHITE, fg=GRAY, font=(FONT, 9), anchor='e').grid(
+                row=row_i, column=0, sticky='e', padx=(8, 8), pady=2)
+            e = tk.Entry(fr, font=(FONT, 10), relief='solid', bd=1,
+                         readonlybackground='#F9F9F9', fg=TEXT)
+            e.insert(0, value or '')
+            e.config(state='readonly')
+            e.grid(row=row_i, column=1, sticky='ew', pady=2)
             row_i += 1
+
+        def add_items():
+            """One line per product: unit price in a right-aligned column, then the name."""
+            nonlocal row_i
+            tk.Label(fr, text='商品明細', bg=WHITE, fg=GRAY, font=(FONT, 9)).grid(
+                row=row_i, column=0, sticky='ne', padx=(8, 8), pady=2)
+            font  = (FONT, 10)
+            price = int(fr.tk.call('font', 'measure', font, '000,000'))
+            line  = int(fr.tk.call('font', 'metrics', font, '-linespace'))
+            t = tk.Text(fr, font=font, relief='solid', bd=1, bg='#F9F9F9', fg=TEXT,
+                        height=len(items), wrap='char', tabs=(price, 'right', price + 12, 'left'))
+            t.tag_configure('item', lmargin2=price + 12)
+            t.tag_configure('returned', foreground=RED)
+            t.tag_configure('hint', foreground=GRAY)
+            for n, it in enumerate(items):
+                qty, back = it['quantity'], it['returned_qty']
+                mark = '' if not back else '[退] ' if back == qty else f'[退{back}件] '
+                cost = '未知' if it['unit_price'] is None else f"{it['unit_price']:,.0f}"
+                t.insert('end', ('\n' if n else '') + f"\t{cost}\t{mark}{it['item_name']}" +
+                         (f' ×{qty}' if qty > 1 else ''),
+                         ('item', 'returned') if back == qty else 'item')
+            if any(it['unit_price'] is None for it in items):
+                t.insert('end', '\n單價未知：到「查售價」按「補齊單價」即可補上', 'hint')
+            t.config(state='disabled')
+            t.grid(row=row_i, column=1, sticky='ew', pady=2)
+            row_i += 1
+
+            def fit(_event):  # as tall as the wrapped text; the popup itself scrolls
+                pixels = int(t.tk.call(t, 'count', '-update', '-ypixels', '1.0', 'end'))
+                t.config(height=-(-pixels // line))
+            t.bind('<Configure>', fit)
 
         add_field('訂單編號',     o['order_id'])
         add_field('訂單狀態',     o['order_status'])
@@ -2384,13 +2406,14 @@ class App(tk.Tk):
         add_field('訂單完成時間', o['order_complete_time'])
 
         # Product area
-        if multi_item:
-            product_text = '\n'.join(f'{i+1}. {p}' for i, p in enumerate(product_parts))
-            add_field('商品明細', product_text, height=min(len(product_parts) + 1, 5))
+        if len(items) > 1:
+            add_items()
         else:
-            add_field('商品名稱', raw_product)
+            add_field('商品名稱', o['product_name'])
             if (o['product_option'] or '').strip():
                 add_field('商品選項', o['product_option'])
+            if items and items[0]['quantity'] > 1 and items[0]['unit_price'] is not None:
+                add_field('單價', f"NT$ {items[0]['unit_price']:,.0f}")
 
         popup_orig     = o['original_price'] or 0
         popup_refunded = _get_refunded(o)
