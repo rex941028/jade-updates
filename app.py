@@ -7,7 +7,9 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 import tkinter as tk
+import unicodedata
 import urllib.error
 import urllib.request
 from tkinter import filedialog, messagebox, ttk
@@ -22,7 +24,7 @@ DB_PATH  = os.path.join(BASE_DIR, 'data', 'customers.db')
 
 # ── 版本與自動更新 ─────────────────────────────────────────────────────────────
 # 每次推送更新時，同步修改此版本號。
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # 將此 URL 設為你 GitHub 上 update.json 的 Raw 連結。
 # 範例：https://raw.githubusercontent.com/你的帳號/jade-updates/main/update.json
@@ -61,6 +63,39 @@ def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+_BACKUP_KEEP = 10
+
+
+def _backup_db() -> str:
+    """Copy the database to data/backup/, keep the newest _BACKUP_KEEP files. Returns the path."""
+    folder = os.path.join(os.path.dirname(DB_PATH), 'backup')
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f'customers_{datetime.datetime.now():%Y%m%d_%H%M%S}.db')
+    tmp  = path + '.tmp'
+    src, dst = get_db(), sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.replace(tmp, path)
+    names = sorted(n for n in os.listdir(folder)
+                   if n.startswith('customers_') and n.endswith('.db'))
+    for old in names[:-_BACKUP_KEEP]:
+        try:
+            os.remove(os.path.join(folder, old))
+        except OSError:
+            pass  # locked by sync/antivirus: it goes next time
+    return path
+
+
+def _insert_row(conn, table: str, row: dict):
+    """Insert a dict taken from the same table, every column except the autoincrement id."""
+    cols = [k for k in row if k != 'id']
+    conn.execute(f"INSERT INTO {table} ({','.join(cols)}) "
+                 f"VALUES ({','.join(':' + k for k in cols)})", row)
 
 
 def init_db():
@@ -114,6 +149,18 @@ def init_db():
             updated_orders INTEGER DEFAULT 0,
             new_customers  INTEGER DEFAULT 0
         );
+        -- One row per product line. NULL prices = converted from a pre-1.3.0 multi-item
+        -- order whose per-item price was never stored; re-importing the report fills them.
+        CREATE TABLE IF NOT EXISTS order_items (
+            order_id       TEXT    NOT NULL,
+            line_no        INTEGER NOT NULL,
+            item_name      TEXT    NOT NULL DEFAULT '',
+            quantity       INTEGER NOT NULL DEFAULT 1,
+            returned_qty   INTEGER NOT NULL DEFAULT 0,
+            unit_price     REAL,
+            original_price REAL,
+            PRIMARY KEY (order_id, line_no)
+        );
     ''')
     for col_def in (
         "ALTER TABLE orders ADD COLUMN original_price   REAL DEFAULT 0",
@@ -131,10 +178,104 @@ def init_db():
         except Exception:
             pass
     conn.commit()
+    if conn.execute(f'SELECT 1 {_ORDERS_WITHOUT_ITEMS} LIMIT 1').fetchone():
+        try:
+            _backup_db()
+        except Exception:
+            pass  # conversion only adds rows, so a failed backup must not block startup
+        _backfill_order_items(conn)
+        conn.commit()
     conn.close()
 
 
+_ORDERS_WITHOUT_ITEMS = ('FROM orders WHERE NOT EXISTS '
+                         '(SELECT 1 FROM order_items i WHERE i.order_id = orders.order_id)')
+_QTY_SUFFIX_RE = re.compile(r' ×(\d+)$')
+
+
+def _parse_legacy_items(order) -> list:
+    """Split a pre-1.3.0 product_name ('[退] A | B（option） ×2') back into item dicts."""
+    raw       = order['product_name'] or ''
+    total_qty = order['quantity'] or 1
+    items     = []
+    for part in raw.split(' | '):
+        returned = part.startswith('[退] ')
+        name     = part[len('[退] '):] if returned else part
+        m        = _QTY_SUFFIX_RE.search(name)
+        qty      = int(m.group(1)) if m else 1
+        items.append(dict(item_name=name[:m.start()] if m else name, quantity=qty,
+                          returned_qty=qty if returned else 0,
+                          unit_price=None, original_price=None))
+
+    if sum(it['quantity'] for it in items) != total_qty:
+        # A name that itself contains ' | ': keep the order as one line, price unknown.
+        return [dict(item_name=raw, quantity=total_qty,
+                     returned_qty=total_qty if raw.startswith('[退] ') else 0,
+                     unit_price=None, original_price=None)]
+
+    # Earliest imports recorded only the refund status, no [退] marker: whole order returned.
+    if (order['refund_status'] or '').strip() and not any(it['returned_qty'] for it in items):
+        for it in items:
+            it['returned_qty'] = it['quantity']
+    if len(items) == 1:
+        items[0]['unit_price'] = items[0]['original_price'] = order['original_price']
+    return items
+
+
+def _backfill_order_items(conn):
+    """Create order_items for orders that have none (imported before 1.3.0)."""
+    for o in conn.execute(f'SELECT * {_ORDERS_WITHOUT_ITEMS}').fetchall():
+        items = _parse_legacy_items(o)
+        _write_items(conn, o['order_id'], items)
+        qty = items[0]['quantity']
+        if (len(items) == 1 and qty > 1 and items[0]['original_price'] is not None
+                and (o['original_price'] or 0) < (o['product_price'] or 0)):
+            # Old imports stored one unit's price for "×N" lines.
+            conn.execute('UPDATE orders SET original_price = original_price * ?, '
+                         'refunded_price = COALESCE(refunded_price, 0) * ? WHERE order_id = ?',
+                         (qty, qty, o['order_id']))
+
+
+def _write_items(conn, order_id: str, items: list):
+    """Replace all product lines of one order."""
+    conn.execute('DELETE FROM order_items WHERE order_id = ?', (order_id,))
+    conn.executemany(
+        'INSERT INTO order_items (order_id, line_no, item_name, quantity, returned_qty, '
+        'unit_price, original_price) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [(order_id, n, it['item_name'], it['quantity'], it['returned_qty'],
+          it['unit_price'], it['original_price']) for n, it in enumerate(items)])
+
+
+def _fill_missing_prices(conn, order_id: str, items: list):
+    """Fill unknown prices only; quantities and returns stay as they are."""
+    conn.executemany(
+        'UPDATE order_items SET unit_price = ?, original_price = ? '
+        'WHERE order_id = ? AND line_no = ? AND item_name = ? AND unit_price IS NULL',
+        [(it['unit_price'], it['original_price'], order_id, n, it['item_name'])
+         for n, it in enumerate(items)])
+
+
 # ── Excel helpers (file opened exactly once) ──────────────────────────────────
+
+class _ReportError(Exception):
+    """A report that cannot be read, with a message the user can act on."""
+
+
+def _check_report_format(filepath):
+    """Reject password-protected and old .xls files, which openpyxl cannot open."""
+    with open(filepath, 'rb') as f:
+        if f.read(8) != bytes.fromhex('d0cf11e0a1b11ae1'):  # OLE container
+            return
+        encrypted = 'EncryptedPackage'.encode('utf-16le') in f.read()
+    if encrypted:
+        raise _ReportError(
+            '這份報表有密碼保護，系統無法直接讀取。\n\n'
+            '請用 Excel 開啟並輸入密碼，再到「檔案 → 資訊 → 保護活頁簿 → 以密碼加密」\n'
+            '把密碼清空後存檔，然後重新匯入。')
+    raise _ReportError(
+        '這是舊版 Excel 格式（.xls），系統無法讀取。\n\n'
+        '請用 Excel 開啟後，另存為 .xlsx 再匯入。')
+
 
 def _parse_excel(filepath):
     """
@@ -142,6 +283,7 @@ def _parse_excel(filepath):
     Multi-item orders: product names are joined with ' | ' in product_name field.
     Returns (order_map, price_acc, filename).
     """
+    _check_report_format(filepath)
     wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
     ws = wb.active
     raw_headers = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
@@ -171,8 +313,9 @@ def _parse_excel(filepath):
 
     order_map          = {}
     price_acc          = {}
-    refunded_price_acc = {}  # order_id → sum of refunded items' original price
-    product_items      = {}  # order_id → item strings (refunded items prefixed with [退])
+    refunded_price_acc = {}  # order_id → sum of returned pieces' original price
+    product_items      = {}  # order_id → item strings (returned items prefixed with [退])
+    items_acc          = {}  # order_id → order_items rows
     qty_acc            = {}  # order_id → total quantity
 
     for row in ws.iter_rows(min_row=2, values_only=True):
@@ -187,20 +330,24 @@ def _parse_excel(filepath):
         item_price = gf(row, '商品原價')
         is_row_refunded = bool(row_refund.strip())
 
-        # Accumulate prices (track refunded portion separately)
-        price_acc[oid] = price_acc.get(oid, 0.0) + item_price
-        if is_row_refunded:
-            refunded_price_acc[oid] = refunded_price_acc.get(oid, 0.0) + item_price
+        # A refund status without a returned quantity counts as the whole line returned
+        qty      = gi(row, '數量')
+        returned = min(int(gf(row, '退貨數量')), qty) or (qty if is_row_refunded else 0)
 
-        # Accumulate product item description (mark refunded items visually)
-        name   = gv(row, '商品名稱')
+        # Accumulate prices (track refunded portion separately)
+        price_acc[oid] = price_acc.get(oid, 0.0) + item_price * qty
+        refunded_price_acc[oid] = refunded_price_acc.get(oid, 0.0) + item_price * returned
+
+        # Accumulate product item description (mark returned items visually)
+        item   = gv(row, '商品名稱')
         option = gv(row, '商品選項名稱')
-        qty    = gi(row, '數量')
-        item   = name
         if option:  item += f'（{option}）'
+        items_acc.setdefault(oid, []).append(dict(
+            item_name=item, quantity=qty, returned_qty=returned,
+            unit_price=gf(row, '商品活動價格') or item_price, original_price=item_price))
         if qty > 1: item += f' ×{qty}'
-        if is_row_refunded:
-            item = '[退] ' + item
+        if returned:
+            item = ('[退] ' if returned == qty else f'[退{returned}件] ') + item
         product_items.setdefault(oid, []).append(item)
         qty_acc[oid] = qty_acc.get(oid, 0) + qty
 
@@ -248,6 +395,7 @@ def _parse_excel(filepath):
         order_map[oid]['product_name']   = ' | '.join(product_items.get(oid, []))
         order_map[oid]['quantity']       = qty_acc.get(oid, 1)
         order_map[oid]['refunded_price'] = refunded_price_acc.get(oid, 0.0)
+        order_map[oid]['items']          = items_acc[oid]
 
     wb.close()
     return order_map, price_acc, os.path.basename(filepath)
@@ -304,6 +452,8 @@ def _write_to_db(order_map, price_acc, filename, skip_existing=False):
                         'order_complete_time=:order_complete_time, '
                         'buyer_note=:buyer_note, seller_note=:seller_note '
                         'WHERE order_id=:order_id', od)
+                    _write_items(conn, oid, od['items'])
+            _fill_missing_prices(conn, oid, od['items'])
             upd_o += 1
         else:
             conn.execute(
@@ -320,6 +470,7 @@ def _write_to_db(order_map, price_acc, filename, skip_existing=False):
                 ':payment_fee, :return_shipping, :refunded_price, :city, :district, :payment_method, '
                 ':shipping_method, :tracking_number, :order_complete_time, '
                 ':buyer_note, :seller_note)', od)
+            _write_items(conn, oid, od['items'])
             new_o += 1
 
     conn.execute(
@@ -383,7 +534,7 @@ def _scan_line_from_notes():
     return len(updates)
 
 
-# ── Image OCR via Claude API ──────────────────────────────────────────────────
+# ── Image OCR (Gemini or Claude API) ──────────────────────────────────────────────────
 
 _SETTINGS_PATH = os.path.join(BASE_DIR, 'data', 'settings.json')
 
@@ -425,8 +576,8 @@ def _increment_ocr_count():
 
 def _get_api_auth():
     """Return (api_type, credential) or None.
-    api_type: 'gemini' | 'anthropic' | 'anthropic-oauth'
-    Priority: Gemini (free) → Anthropic API key → Claude Code OAuth."""
+    api_type: 'gemini' | 'anthropic'
+    Priority: Gemini (free) → Anthropic API key."""
     gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
     if not gemini_key:
         gemini_key = _load_settings().get('gemini_api_key', '').strip()
@@ -440,17 +591,6 @@ def _get_api_auth():
     key = _load_settings().get('anthropic_api_key', '').strip()
     if key:
         return ('anthropic', key)
-
-    creds_path = os.path.join(os.path.expanduser('~'), '.claude', '.credentials.json')
-    if os.path.exists(creds_path):
-        try:
-            with open(creds_path, 'r', encoding='utf-8') as f:
-                creds = json.load(f)
-            token = (creds.get('claudeAiOauth') or {}).get('accessToken', '')
-            if token:
-                return ('anthropic-oauth', token)
-        except Exception:
-            pass
 
     return None
 
@@ -508,7 +648,6 @@ def _test_gemini_key(key: str):
 
 
 def _ocr_with_gemini(b64: str, mime: str, key: str) -> dict:
-    import time as _time
     model = (_load_settings().get('gemini_model') or '').strip() or _GEMINI_FALLBACK_MODEL
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}'
     payload = {
@@ -540,11 +679,11 @@ def _ocr_with_gemini(b64: str, mime: str, key: str) -> dict:
                 if 'quota' in raw.lower():
                     raise RuntimeError('QUOTA_EXCEEDED')
                 if attempt < 2:
-                    _time.sleep(20 * (attempt + 1))
+                    time.sleep(20 * (attempt + 1))
                     continue
                 raise RuntimeError('RATE_LIMITED')
             if e.code == 503 and attempt < 2:
-                _time.sleep(8)
+                time.sleep(8)
                 continue
             detail = e.read().decode('utf-8', errors='replace')[:300]
             last_err = RuntimeError(f'Gemini API 錯誤 {e.code}：{detail}')
@@ -558,20 +697,12 @@ def _ocr_with_gemini(b64: str, mime: str, key: str) -> dict:
     return _parse_ocr_json(text)
 
 
-def _ocr_with_anthropic(b64: str, mime: str, api_type: str, credential: str) -> dict:
-    import time as _time
-    if api_type == 'anthropic-oauth':
-        headers = {
-            'Authorization': f'Bearer {credential}',
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json',
-        }
-    else:
-        headers = {
-            'x-api-key': credential,
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json',
-        }
+def _ocr_with_anthropic(b64: str, mime: str, key: str) -> dict:
+    headers = {
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+    }
     payload = {
         'model': 'claude-haiku-4-5-20251001',
         'max_tokens': 256,
@@ -596,7 +727,7 @@ def _ocr_with_anthropic(b64: str, mime: str, api_type: str, credential: str) -> 
             if e.code in (401, 403):
                 raise RuntimeError('AUTH_INVALID')
             if e.code == 429 and attempt < 2:
-                _time.sleep(8)
+                time.sleep(8)
                 continue
             detail = e.read().decode('utf-8', errors='replace')[:300]
             last_err = RuntimeError(f'API 回傳錯誤 {e.code}：{detail}')
@@ -606,6 +737,10 @@ def _ocr_with_anthropic(b64: str, mime: str, api_type: str, credential: str) -> 
         raise last_err
     text = (body.get('content') or [{}])[0].get('text', '').strip()
     return _parse_ocr_json(text)
+
+
+# Seconds between the starts of two recognitions, to stay under Gemini's per-minute limit.
+_OCR_INTERVAL = 5.0
 
 
 def _ocr_shipping_label(image_path: str) -> dict:
@@ -627,7 +762,7 @@ def _ocr_shipping_label(image_path: str) -> dict:
     if api_type == 'gemini':
         return _ocr_with_gemini(b64, mime, credential)
     else:
-        return _ocr_with_anthropic(b64, mime, api_type, credential)
+        return _ocr_with_anthropic(b64, mime, credential)
 
 
 # ── Auto-update ───────────────────────────────────────────────────────────────
@@ -650,6 +785,17 @@ def _fetch_update_info() -> dict | None:
         return None
 
 
+def _validate_update(code: bytes):
+    """Raise ValueError unless code is a complete Python file: a broken one could never start again."""
+    snippet = code[:500].decode('utf-8', errors='replace')
+    if 'import' not in snippet and 'def ' not in snippet:
+        raise ValueError('下載的檔案內容異常，請稍後再試。')
+    try:
+        compile(code, 'app.py', 'exec')
+    except (SyntaxError, ValueError) as e:
+        raise ValueError(f'下載的檔案不完整或有錯誤，已保留目前版本。（{e}）') from e
+
+
 def _do_update(root, app_url: str, new_ver: str):
     """Download new app.py and replace current file. Shows result dialog."""
     this_file  = os.path.abspath(__file__)
@@ -660,10 +806,7 @@ def _do_update(root, app_url: str, new_ver: str):
         with urllib.request.urlopen(req, timeout=60) as resp:
             new_code = resp.read()
 
-        # Basic sanity check — must look like a Python file
-        snippet = new_code[:500].decode('utf-8', errors='replace')
-        if 'import' not in snippet and 'def ' not in snippet:
-            raise ValueError('下載的檔案內容異常，請稍後再試。')
+        _validate_update(new_code)
 
         with open(tmp_path, 'wb') as f:
             f.write(new_code)
@@ -793,6 +936,104 @@ _NET_SQL = (
     "       - seller_coupon - transaction_fee - service_fee - payment_fee - return_shipping "
     "END"
 )
+
+
+# Sales after refunds. The header, customer list, customer card and line chart all use this
+# one definition so their totals agree. (No refunded_price + refund status = full refund.)
+_SALES_SQL = (
+    "CASE WHEN COALESCE(refunded_price,0)>0 OR refund_status='' OR refund_status IS NULL "
+    "     THEN original_price - COALESCE(refunded_price,0) ELSE 0 END"
+)
+
+_PERIOD_FMT = {'年': '%Y', '月': '%Y-%m', '日': '%Y-%m-%d'}
+
+
+def _date_clause(start, end):
+    """Return (sql, params) limiting order_date to start..end; either side may be None."""
+    sql, params = '', []
+    if start:
+        sql += ' AND order_date >= ?'; params.append(start)
+    if end:
+        sql += ' AND order_date <= ?'; params.append(end + ' 23:59:59')
+    return sql, params
+
+
+def _category_stats(gran, start, end, cats):
+    """Net quantity and amount (returns subtracted) per period for each category keyword.
+
+    Returns (rows, estimated): rows = [{'period', 'qty': [...], 'amt': [...]}] in cats order.
+    Items without a stored price use the order's average price per kept piece;
+    estimated = how many kept pieces were priced that way.
+    """
+    date_sql, date_params = _date_clause(start, end)
+    likes = [f'%{c}%' for c in cats]
+    cols  = ''.join(', SUM(CASE WHEN name LIKE ? THEN kept ELSE 0 END)' for _ in cats)
+    cols += ''.join(', SUM(CASE WHEN name LIKE ? THEN amount ELSE 0 END)' for _ in cats)
+    cols += (', SUM(CASE WHEN no_price AND (' + ' OR '.join('name LIKE ?' for _ in cats) +
+             ') THEN kept ELSE 0 END)')
+    conn = get_db()
+    rows = conn.execute(f'''
+        WITH lines AS (
+            SELECT strftime('{_PERIOD_FMT[gran]}', o.order_date) period,
+                   i.item_name name,
+                   i.quantity - i.returned_qty kept,
+                   i.original_price IS NULL no_price,
+                   (i.quantity - i.returned_qty) * COALESCE(
+                       i.original_price,
+                       (o.original_price - COALESCE(o.refunded_price, 0)) /
+                       (SELECT NULLIF(SUM(x.quantity - x.returned_qty), 0)
+                        FROM order_items x WHERE x.order_id = i.order_id),
+                       0) amount
+            FROM order_items i JOIN orders o ON o.order_id = i.order_id
+            WHERE o.order_status != '不成立'{date_sql}
+        )
+        SELECT period{cols} FROM lines
+        WHERE period IS NOT NULL GROUP BY period ORDER BY period
+    ''', date_params + likes * 3).fetchall()
+    conn.close()
+    n = len(cats)
+    return ([{'period': r[0], 'qty': list(r[1:n + 1]), 'amt': [float(v) for v in r[n + 1:2 * n + 1]]}
+             for r in rows],
+            sum(r[2 * n + 1] for r in rows))
+
+
+# ── Sold price search ─────────────────────────────────────────────────────────
+
+# Category words sellers glue to a description: '烏雞平安扣' has to find '烏雞種平安扣'.
+_PRICE_WORDS = ('平安扣', '平安鐲', '貴妃鐲', '叮噹鐲', '手鐲', '玉鐲', '佛公', '戒指', '玉戒',
+                '耳環', '耳勾', '耳線', '項鍊', '手鍊', '手繩', '手珠', '手串', '串珠', '吊墜',
+                '掛件', '原石', '無事牌')
+_PRICE_TOKEN_RE = re.compile(
+    '(' + '|'.join(_PRICE_WORDS) + r'|[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)|[\W_]+')
+
+
+def _price_tokens(query: str) -> list:
+    """Split a product query into words; every word must appear in the item name."""
+    parts = _PRICE_TOKEN_RE.split(unicodedata.normalize('NFKC', query))
+    return [p for p in parts if p]
+
+
+def _search_sold_items(query: str) -> list:
+    """Sold product lines (cancelled orders excluded) matching every word, newest first."""
+    tokens = _price_tokens(query)
+    if not tokens:
+        return []
+    conn = get_db()
+    rows = conn.execute(
+        'SELECT o.order_id, o.order_date, i.item_name, i.quantity, i.returned_qty, i.unit_price '
+        'FROM order_items i JOIN orders o ON o.order_id = i.order_id '
+        "WHERE o.order_status != '不成立'" + ' AND i.item_name LIKE ?' * len(tokens) +
+        ' ORDER BY o.order_date DESC, o.order_id, i.line_no',
+        [f'%{t}%' for t in tokens]).fetchall()
+    conn.close()
+    return rows
+
+
+def _count_missing_prices() -> int:
+    conn = get_db()
+    n = conn.execute('SELECT COUNT(*) FROM order_items WHERE unit_price IS NULL').fetchone()[0]
+    conn.close()
+    return n
 
 
 # ── Tooltip ───────────────────────────────────────────────────────────────────
@@ -993,22 +1234,14 @@ class _ChartWindow(_BaseChartWindow):
 
     def _refresh(self):
         start, end = self._get_date_range()
-        gran  = self._gran.get()
-        fmt   = {'年': '%Y', '月': '%Y-%m', '日': '%Y-%m-%d'}[gran]
-        where = "WHERE order_status != '不成立'"
-        params = []
-        if start:
-            where += ' AND order_date >= ?'; params.append(start)
-        if end:
-            where += ' AND order_date <= ?'; params.append(end + ' 23:59:59')
+        date_sql, params = _date_clause(start, end)
 
         conn = get_db()
         rows = conn.execute(f'''
-            SELECT strftime('{fmt}', order_date) period,
-                   COALESCE(SUM(CASE WHEN refund_status='' OR refund_status IS NULL
-                                THEN original_price ELSE 0 END), 0) sales,
+            SELECT strftime('{_PERIOD_FMT[self._gran.get()]}', order_date) period,
+                   COALESCE(SUM({_SALES_SQL}), 0) sales,
                    COALESCE(SUM({_NET_SQL}), 0) income
-            FROM orders {where}
+            FROM orders WHERE order_status != '不成立'{date_sql}
             GROUP BY period ORDER BY period
         ''', params).fetchall()
         conn.close()
@@ -1147,6 +1380,7 @@ class _ProductChartWindow(_BaseChartWindow):
         self._init_date_state(start_date, end_date)
         self._metric     = tk.StringVar(value='金額')
         self._chart_data = []
+        self._estimated  = 0
         self._bar_rects  = []
         self._build()
         self.after(80, self._refresh)
@@ -1176,35 +1410,8 @@ class _ProductChartWindow(_BaseChartWindow):
 
     def _refresh(self):
         start, end = self._get_date_range()
-        gran  = self._gran.get()
-        fmt   = {'年': '%Y', '月': '%Y-%m', '日': '%Y-%m-%d'}[gran]
-        where = "WHERE order_status != '不成立'"
-        params = []
-        if start:
-            where += ' AND order_date >= ?'; params.append(start)
-        if end:
-            where += ' AND order_date <= ?'; params.append(end + ' 23:59:59')
-
-        conn = get_db()
-        rows = conn.execute(f'''
-            SELECT strftime('{fmt}', order_date) period,
-                COALESCE(SUM(CASE WHEN product_name LIKE '%手鐲%'  THEN original_price ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN product_name LIKE '%平安扣%' THEN original_price ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN product_name LIKE '%佛公%'  THEN original_price ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN product_name LIKE '%手鐲%'  THEN quantity ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN product_name LIKE '%平安扣%' THEN quantity ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN product_name LIKE '%佛公%'  THEN quantity ELSE 0 END),0)
-            FROM orders {where}
-            GROUP BY period ORDER BY period
-        ''', params).fetchall()
-        conn.close()
-
-        self._chart_data = [
-            {'period': r[0],
-             'amt': [float(r[1]), float(r[2]), float(r[3])],
-             'qty': [int(r[4]),   int(r[5]),   int(r[6])]}
-            for r in rows if r[0]
-        ]
+        self._chart_data, self._estimated = _category_stats(
+            self._gran.get(), start, end, [name for name, _ in self.CATS])
         self._draw()
 
     def _draw(self):
@@ -1249,6 +1456,11 @@ class _ProductChartWindow(_BaseChartWindow):
             lbl = (f'NT${v:,.0f}' if metric == '金額' else f'{int(v):,}')
             c.create_text(ML - 6, y, text=lbl, anchor='e',
                           font=(FONT, 8), fill='#999')
+
+        note = '已扣除退貨（計入原訂單日期）'
+        if metric == '金額' and self._estimated:
+            note += f'　※ 其中 {self._estimated} 件舊訂單以整單均價估算，重新匯入歷史報表即為精確值'
+        c.create_text(ML, 20, text=note, anchor='w', font=(FONT, 9), fill=GRAY)
 
         # Axes
         c.create_line(ML, MT, ML, H - MB, fill='#CCCCCC', width=1)
@@ -1318,6 +1530,140 @@ class _ProductChartWindow(_BaseChartWindow):
 
     def _on_leave(self, _e):
         self._canvas.delete('hover_overlay')
+
+
+# ── Sold Price Search Window ──────────────────────────────────────────────────
+
+class _PriceSearchWindow(tk.Toplevel):
+    """查售價：輸入商品關鍵字，列出所有已賣出商品的單價。"""
+
+    _MAX_ROWS = 500  # keeps typing smooth; the summary always covers every match
+    _COLS = (('date', '訂單日期', 95, 'w'), ('price', '單價 NT$', 85, 'e'),
+             ('qty', '數量', 50, 'center'), ('item', '商品', 560, 'w'),
+             ('note', '備註', 80, 'center'))
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.title('查售價')
+        self.geometry('940x560')
+        self.minsize(640, 360)
+        self.configure(bg=WHITE)
+        self.transient(master)
+        self._job       = None
+        self._order_ids = {}  # tree iid → order_id
+        self._query     = tk.StringVar()
+        self._build()
+        self._query.trace_add('write', lambda *_: self._schedule())
+        self.refresh()
+
+    def _build(self):
+        bar = tk.Frame(self, bg='#EAF4EE', pady=10)
+        bar.pack(fill='x')
+        tk.Label(bar, text='商品名稱：', bg='#EAF4EE', fg=TEXT,
+                 font=(FONT, 11)).pack(side='left', padx=(16, 2))
+        self._entry = tk.Entry(bar, textvariable=self._query, font=(FONT, 12), width=28,
+                               relief='solid', bd=1)
+        self._entry.pack(side='left', padx=4)
+        self._entry.bind('<Return>', lambda _: self.refresh())
+        App._btn(bar, '✕ 清除', GRAY, self._clear, small=True).pack(side='left', padx=6)
+
+        self._summary = tk.Label(self, bg=WHITE, fg=JADE, font=(FONT, 11, 'bold'), anchor='w')
+        self._summary.pack(fill='x', padx=16, pady=(10, 6))
+        tk.Label(self, text='單價為折優惠券前的商品價格；紅字為已退貨，不計入價格範圍。雙擊可看訂單內容。',
+                 bg=WHITE, fg=GRAY, font=(FONT, 9), anchor='w').pack(
+            side='bottom', fill='x', padx=16, pady=(4, 10))
+
+        box = tk.Frame(self, bg=WHITE)
+        box.pack(fill='both', expand=True, padx=16)
+        self._tree = ttk.Treeview(box, columns=[c[0] for c in self._COLS], show='headings',
+                                  selectmode='browse')
+        for cid, text, width, anchor in self._COLS:
+            self._tree.heading(cid, text=text)
+            self._tree.column(cid, width=width, minwidth=40, anchor=anchor, stretch=cid == 'item')
+        self._tree.tag_configure('returned', foreground=RED)
+        self._tree.tag_configure('unknown',  foreground=GRAY)
+        vsb = ttk.Scrollbar(box, orient='vertical', command=self._tree.yview)
+        self._tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side='right', fill='y')
+        self._tree.pack(side='left', fill='both', expand=True)
+        self._tree.bind('<Double-1>', self._open_order)
+        _Tooltip(self._tree, self._full_name)
+        self._entry.focus_set()
+
+    def destroy(self):
+        if self._job:
+            self.after_cancel(self._job)
+            self._job = None
+        super().destroy()
+
+    def _clear(self):
+        self._query.set('')
+        self._entry.focus_set()
+
+    def _schedule(self):
+        """Search shortly after the last keystroke."""
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(150, self.refresh)
+
+    def refresh(self):
+        if self._job:
+            self.after_cancel(self._job)
+            self._job = None
+        query = self._query.get().strip()
+        rows  = _search_sold_items(query)
+
+        self._tree.delete(*self._tree.get_children())
+        self._order_ids.clear()
+        for r in rows[:self._MAX_ROWS]:
+            returned, price = r['returned_qty'], r['unit_price']
+            note = '' if not returned else ('已退貨' if returned == r['quantity']
+                                            else f'退 {returned} 件')
+            tags = (('returned',) if returned == r['quantity'] else
+                    ('unknown',)  if price is None else ())
+            iid = self._tree.insert('', 'end', tags=tags, values=(
+                (r['order_date'] or '')[:10],
+                '待補' if price is None else f'{price:,.0f}',
+                r['quantity'],
+                r['item_name'].removeprefix('瑾琰上品｜'),
+                note))
+            self._order_ids[iid] = r['order_id']
+        self._summary.config(text=self._summarize(query, rows))
+
+    def _summarize(self, query, rows) -> str:
+        if not query:
+            return '輸入商品名稱，例如：烏雞平安扣'
+        if not rows:
+            return f'找不到「{query}」的銷售紀錄'
+        prices  = [r['unit_price'] for r in rows
+                   if r['unit_price'] is not None and r['returned_qty'] < r['quantity']]
+        missing = sum(r['unit_price'] is None for r in rows)
+        text = f'共 {len(rows)} 筆'
+        if len(rows) > self._MAX_ROWS:
+            text += f'（顯示最近 {self._MAX_ROWS} 筆）'
+        if prices:
+            low, high = min(prices), max(prices)
+            text += f'　單價 NT$ {low:,.0f}' + (f'～{high:,.0f}' if high > low else '')
+        if missing:
+            text += f'　※ {missing} 筆單價待補，重新匯入歷史報表即可補齊'
+        return text
+
+    def _full_name(self, event) -> str:
+        """Tooltip text: the whole product name, which is often wider than the column."""
+        iid = self._tree.identify_row(event.y)
+        if not iid or self._tree.identify_column(event.x) != '#4':
+            return ''
+        return self._tree.set(iid, 'item')
+
+    def _open_order(self, _event):
+        sel = self._tree.selection()
+        if not sel:
+            return
+        conn = get_db()
+        order = conn.execute('SELECT * FROM orders WHERE order_id=?',
+                             (self._order_ids[sel[0]],)).fetchone()
+        conn.close()
+        self.master._order_detail_popup(self._tree, {sel[0]: order})
 
 
 # ── Date Range Picker ─────────────────────────────────────────────────────────
@@ -1459,7 +1805,7 @@ class App(tk.Tk):
         super().__init__()
         self.title('瑾琰上品')
         self.geometry('1300x760')
-        self.minsize(950, 620)
+        self.minsize(1010, 620)  # narrowest width that still shows every toolbar button
         self.configure(bg=BG)
         try:
             _icon = tk.PhotoImage(data=_APP_ICON_B64)
@@ -1473,6 +1819,7 @@ class App(tk.Tk):
         self._notes_text = None
         self._sort_col   = None
         self._sort_dir   = 'asc'
+        self._price_win  = None
         # Date filter vars (must exist before _build_toolbar)
         self.start_date_var = tk.StringVar()
         self.end_date_var   = tk.StringVar()
@@ -1575,10 +1922,8 @@ class App(tk.Tk):
                   small=True).pack(side='right', padx=(0, 2))
         self._btn(bar, '商品統計', '#B07000', self._open_product_chart,
                   small=True).pack(side='right', padx=(0, 4))
-        self._quota_lbl = tk.Label(bar, text='', bg='#EAF4EE', fg='#888888',
-                                   font=(FONT, 8), cursor='arrow')
-        self._quota_lbl.pack(side='right', padx=(0, 6))
-        self._update_quota_lbl()
+        self._btn(bar, '查售價', JADE_DARK, self._open_price_search,
+                  small=True).pack(side='right', padx=(0, 4))
 
     def _build_pane(self):
         pw = ttk.PanedWindow(self, orient='horizontal')
@@ -1633,6 +1978,9 @@ class App(tk.Tk):
         self.status_var = tk.StringVar(value='就緒')
         tk.Label(sb, textvariable=self.status_var, bg='#DDEEE5',
                  fg=GRAY, font=(FONT, 9), anchor='w').pack(side='left', padx=10, fill='y')
+        self._quota_lbl = tk.Label(sb, bg='#DDEEE5', font=(FONT, 9))
+        self._quota_lbl.pack(side='right', padx=10)
+        self._update_quota_lbl()
         self._undo_btn = tk.Button(
             sb, text='', bg='#E74C3C', fg=WHITE,
             font=(FONT, 9, 'bold'), relief='flat', cursor='hand2',
@@ -1708,9 +2056,7 @@ class App(tk.Tk):
             f'      (refund_status="" OR refund_status IS NULL '
             f'       OR (COALESCE(refunded_price,0)>0 AND refunded_price<original_price)) THEN 1 END) ok, '
             f'COALESCE(SUM(CASE WHEN order_status!="不成立" THEN {_NET_SQL} ELSE 0 END),0) net_rev, '
-            f'COALESCE(SUM(CASE WHEN order_status!="不成立" '
-            f'               AND (COALESCE(refunded_price,0)>0 OR refund_status="" OR refund_status IS NULL) '
-            f'               THEN (original_price - COALESCE(refunded_price,0)) ELSE 0 END),0) sales_rev '
+            f'COALESCE(SUM(CASE WHEN order_status!="不成立" THEN {_SALES_SQL} ELSE 0 END),0) sales_rev '
             f'FROM orders WHERE shopee_account=?', (acct,)).fetchone()
         conn.close()
         if not c:
@@ -2037,6 +2383,9 @@ class App(tk.Tk):
         conn = get_db()
         c   = conn.execute('SELECT * FROM customers WHERE shopee_account=?', (acct,)).fetchone()
         os_ = conn.execute('SELECT * FROM orders   WHERE shopee_account=?', (acct,)).fetchall()
+        items = conn.execute(
+            'SELECT * FROM order_items WHERE order_id IN '
+            '(SELECT order_id FROM orders WHERE shopee_account=?)', (acct,)).fetchall()
         conn.close()
         if not c:
             return
@@ -2052,8 +2401,11 @@ class App(tk.Tk):
             parent=self)
         if not confirmed:
             return
-        backup = {'customer': dict(c), 'orders': [dict(o) for o in os_]}
+        backup = {'customer': dict(c), 'orders': [dict(o) for o in os_],
+                  'items': [dict(i) for i in items]}
         conn = get_db()
+        conn.execute('DELETE FROM order_items WHERE order_id IN '
+                     '(SELECT order_id FROM orders WHERE shopee_account=?)', (acct,))
         conn.execute('DELETE FROM orders   WHERE shopee_account=?', (acct,))
         conn.execute('DELETE FROM customers WHERE shopee_account=?', (acct,))
         conn.commit()
@@ -2095,26 +2447,17 @@ class App(tk.Tk):
         os_ = backup['orders']
         conn = get_db()
         try:
-            conn.execute(
-                'INSERT INTO customers (shopee_account,real_name,line_account,birthday,'
-                'preferences,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
-                (c['shopee_account'], c['real_name'], c['line_account'], c['birthday'],
-                 c['preferences'], c['notes'], c['created_at'], c['updated_at']))
+            _insert_row(conn, 'customers', c)
         except sqlite3.IntegrityError:
             pass
         for o in os_:
             try:
-                conn.execute(
-                    'INSERT INTO orders (order_id,shopee_account,order_status,refund_status,'
-                    'order_date,product_name,product_option,quantity,product_price,paid_amount,'
-                    'original_price,seller_coupon,transaction_fee,service_fee,payment_fee,'
-                    'return_shipping,city,district,payment_method,shipping_method,'
-                    'tracking_number,order_complete_time,buyer_note,seller_note) VALUES '
-                    '(:order_id,:shopee_account,:order_status,:refund_status,'
-                    ':order_date,:product_name,:product_option,:quantity,:product_price,:paid_amount,'
-                    ':original_price,:seller_coupon,:transaction_fee,:service_fee,:payment_fee,'
-                    ':return_shipping,:city,:district,:payment_method,:shipping_method,'
-                    ':tracking_number,:order_complete_time,:buyer_note,:seller_note)', o)
+                _insert_row(conn, 'orders', o)
+            except sqlite3.IntegrityError:
+                pass
+        for i in backup['items']:
+            try:
+                _insert_row(conn, 'order_items', i)
             except sqlite3.IntegrityError:
                 pass
         conn.commit()
@@ -2135,12 +2478,7 @@ class App(tk.Tk):
         end_d   = self.end_date_var.get().strip()
 
         # Build date clause pieces for order-level queries
-        d_cond   = ''
-        d_params = []
-        if start_d:
-            d_cond += ' AND order_date >= ?'; d_params.append(start_d)
-        if end_d:
-            d_cond += ' AND order_date <= ?'; d_params.append(end_d + ' 23:59:59')
+        d_cond, d_params = _date_clause(start_d, end_d)
 
         # ── Sort ──────────────────────────────────────────────────────────
         if self._sort_col:
@@ -2183,9 +2521,7 @@ class App(tk.Tk):
                f'COUNT(CASE WHEN o.order_status!="不成立" AND '
                f'     (o.refund_status="" OR o.refund_status IS NULL '
                f'      OR (COALESCE(o.refunded_price,0)>0 AND o.refunded_price<o.original_price)) THEN 1 END) cnt,'
-               f'COALESCE(SUM(CASE WHEN o.order_status!="不成立" '
-               f'    AND (COALESCE(o.refunded_price,0)>0 OR o.refund_status="" OR o.refund_status IS NULL) '
-               f'    THEN (o.original_price - COALESCE(o.refunded_price,0)) ELSE 0 END),0) sales_rev,'
+               f'COALESCE(SUM(CASE WHEN o.order_status!="不成立" THEN {_SALES_SQL} ELSE 0 END),0) sales_rev,'
                f'COALESCE(SUM(CASE WHEN o.order_status!="不成立" THEN {_NET_SQL} ELSE 0 END),0) rev,'
                f'MAX(o.order_date) last_date '
                f'FROM customers c LEFT JOIN orders o ON c.shopee_account=o.shopee_account '
@@ -2213,10 +2549,8 @@ class App(tk.Tk):
             f"WHERE refund_status!='' AND refund_status IS NOT NULL{d_cond}",
             d_params).fetchone()[0]
         ts = conn.execute(
-            f"SELECT COALESCE(SUM(CASE "
-            f"  WHEN COALESCE(refunded_price,0)>0 OR refund_status='' OR refund_status IS NULL "
-            f"  THEN (original_price - COALESCE(refunded_price,0)) ELSE 0 END),0) "
-            f"FROM orders WHERE order_status!='不成立'{d_cond}",
+            f"SELECT COALESCE(SUM({_SALES_SQL}),0) FROM orders "
+            f"WHERE order_status!='不成立'{d_cond}",
             d_params).fetchone()[0]
         tr = conn.execute(
             f"SELECT COALESCE(SUM({_NET_SQL}),0) FROM orders "
@@ -2324,6 +2658,13 @@ class App(tk.Tk):
                             start_date=self.start_date_var.get().strip() or None,
                             end_date=self.end_date_var.get().strip() or None)
 
+    def _open_price_search(self):
+        if self._price_win and self._price_win.winfo_exists():
+            self._price_win.lift()
+            self._price_win.focus_set()
+        else:
+            self._price_win = _PriceSearchWindow(self)
+
     def _import_excel(self):
         paths = filedialog.askopenfilenames(
             title='選擇蝦皮訂單報表（可多選）',
@@ -2344,10 +2685,11 @@ class App(tk.Tk):
                 dups = _find_dup_orders(order_map)
                 parsed.append((order_map, price_acc, filename, dups))
             except Exception as e:
+                hint = '' if isinstance(e, _ReportError) else \
+                    '\n\n請確認檔案已在 Excel 中關閉，再重試。'
                 messagebox.showerror(
                     '讀取失敗',
-                    f'無法讀取檔案：\n{os.path.basename(path)}\n\n{e}\n\n'
-                    '請確認檔案已在 Excel 中關閉，再重試。',
+                    f'無法讀取檔案：\n{os.path.basename(path)}\n\n{e}{hint}',
                     parent=self)
                 self.status_var.set('匯入失敗')
                 return
@@ -2367,9 +2709,21 @@ class App(tk.Tk):
                 f'【注意】系統會自動比對訂單完成時間，\n'
                 f'若系統內已有較新的資料，該筆訂單會自動跳過，\n'
                 f'不會被舊資料覆蓋。\n\n'
-                f'（選「否」則略過所有重複訂單，只匯入全新資料）',
+                f'（選「否」則略過所有重複訂單，只匯入全新資料）\n\n'
+                f'不論選哪一個，都會補上舊訂單缺少的商品單價。',
                 parent=self)
             skip_existing = not answer
+
+        try:
+            _backup_db()
+        except Exception as e:
+            if not messagebox.askyesno(
+                    '備份失敗',
+                    f'匯入前自動備份資料庫失敗：\n{e}\n\n是否仍要繼續匯入？',
+                    parent=self):
+                self.status_var.set('已取消匯入')
+                return
+        missing_before = _count_missing_prices()
 
         # Phase 3: show progress dialog and import
         prog = self._make_excel_progress(total)
@@ -2388,8 +2742,11 @@ class App(tk.Tk):
                 prog.mark_done(filename, False, 0, 0, 0, 0)
 
         prog.close()
+        filled = missing_before - _count_missing_prices()
         _scan_line_from_notes()
         self._refresh_list()
+        if self._price_win and self._price_win.winfo_exists():
+            self._price_win.refresh()
 
         if errors:
             err_text = '\n'.join(f'  • {fn}：{msg}' for fn, msg in errors)
@@ -2402,6 +2759,8 @@ class App(tk.Tk):
                f'新增客戶：{total_nc} 位\n新增訂單：{total_no} 筆\n更新訂單：{total_uo} 筆')
         if total_sk:
             msg += f'\n略過重複：{total_sk} 筆'
+        if filled > 0:
+            msg += f'\n補齊單價：{filled} 件'
         if errors:
             msg += f'\n失敗檔案：{len(errors)} 個'
         messagebox.showinfo('匯入完成', msg, parent=self)
@@ -2516,6 +2875,10 @@ class App(tk.Tk):
         log_lbl.pack(anchor='w')
 
         dlg.update()
+        try:
+            dlg.grab_set()  # the window stays responsive now, so block other actions meanwhile
+        except tk.TclError:
+            pass  # main window is minimised
         log_lines = []
 
         class _Handle:
@@ -2733,6 +3096,37 @@ class App(tk.Tk):
             return True
         return self._show_api_key_dialog()
 
+    def _run_in_background(self, fn):
+        """Run fn() in a thread while the window keeps responding; return its result or raise."""
+        result = {}
+        done   = tk.BooleanVar(self, False)
+
+        def work():
+            try:
+                result['value'] = fn()
+            except Exception as e:
+                result['error'] = e
+
+        thread = threading.Thread(target=work, daemon=True)
+
+        def poll():
+            if thread.is_alive():
+                self.after(40, poll)
+            else:
+                done.set(True)
+
+        # Closing the main window here would leave wait_variable waiting forever.
+        self.protocol('WM_DELETE_WINDOW', lambda: None)
+        try:
+            thread.start()
+            self.after(0, poll)  # not poll(): done must not be set before we start waiting
+            self.wait_variable(done)
+        finally:
+            self.protocol('WM_DELETE_WINDOW', self.destroy)
+        if 'error' in result:
+            raise result['error']
+        return result['value']
+
     def _import_images(self):
         paths = filedialog.askopenfilenames(
             title='選擇出貨標籤圖片（可多選）',
@@ -2753,12 +3147,18 @@ class App(tk.Tk):
         # ── Phase 1: OCR all images (with progress dialog) ───────────────
         prog = self._make_ocr_progress(total)
 
+        next_start = 0.0
         for i, path in enumerate(paths):
             fname = os.path.basename(path)
             prog.advance(i, fname)
 
+            wait = next_start - time.monotonic()
+            if wait > 0:
+                self._run_in_background(lambda: time.sleep(wait))
+            next_start = time.monotonic() + _OCR_INTERVAL
+
             try:
-                ocr = _ocr_shipping_label(path)
+                ocr = self._run_in_background(lambda: _ocr_shipping_label(path))
             except RuntimeError as e:
                 msg = str(e)
                 if msg == 'QUOTA_EXCEEDED':
@@ -2808,7 +3208,7 @@ class App(tk.Tk):
                         prog = self._make_ocr_progress(total)
                         prog.advance(i, fname)
                         try:
-                            ocr = _ocr_shipping_label(path)
+                            ocr = self._run_in_background(lambda: _ocr_shipping_label(path))
                         except Exception as e2:
                             errors.append((fname, str(e2)))
                             prog.mark_done(fname, ok=False)
@@ -2825,11 +3225,6 @@ class App(tk.Tk):
                 errors.append((fname, str(e)))
                 prog.mark_done(fname, ok=False)
                 continue
-
-            # Delay between images to stay safely under Gemini's per-minute limit
-            if i < total - 1:
-                import time as _time
-                _time.sleep(5)
 
             order_id  = (ocr.get('order_id')  or '').strip()
             real_name = (ocr.get('real_name') or '').strip()
